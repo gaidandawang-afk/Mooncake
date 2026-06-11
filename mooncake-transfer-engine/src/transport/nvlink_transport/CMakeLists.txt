@@ -3,5 +3,6 @@ file(GLOB NVLINK_SOURCES "*.cpp")
 add_library(nvlink_transport OBJECT ${NVLINK_SOURCES})
 
 if (USE_CUDA)
-target_include_directories(nvlink_transport PUBLIC  CUDA::cudart "/usr/local/cuda/include")
+find_package(CUDAToolkit REQUIRED)
+target_include_directories(nvlink_transport PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
 endif()

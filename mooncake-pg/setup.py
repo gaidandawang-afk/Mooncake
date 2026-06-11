@@ -46,12 +46,14 @@ setup(
             extra_compile_args={
                 "cxx": [
                     f"-D_GLIBCXX_USE_CXX11_ABI={abi_flag}",
+                    "-DGLOG_USE_GLOG_EXPORT",
                     "-std=c++20",
                     "-O3",
                     "-g0",
                 ],
                 "nvcc": [
                     f"-D_GLIBCXX_USE_CXX11_ABI={abi_flag}",
+                    "-DGLOG_USE_GLOG_EXPORT",
                     "-std=c++20",
                     "-Xcompiler",
                     "-O3",
