@@ -26,6 +26,45 @@ constexpr const char* SPARSE_ERROR_MSG = "Sparse op not supported.";
 constexpr const char* REDUCE_DTYPE_ERROR_MSG = "Unsupported reduce dtype: ";
 constexpr int kBarrierDummyTensorSize = 1;
 
+namespace {
+
+void copyCudaToHostSync(void* dst, const void* src, size_t bytes) {
+    cudaError_t err = cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost);
+    TORCH_CHECK(err == cudaSuccess,
+                c10::str("Failed to copy CUDA tensor to CPU staging buffer: ",
+                          cudaGetErrorString(err)));
+}
+
+void copyHostToCudaSync(void* dst, const void* src, size_t bytes) {
+    cudaError_t err = cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice);
+    TORCH_CHECK(err == cudaSuccess,
+                c10::str("Failed to copy CPU staging buffer to CUDA tensor: ",
+                          cudaGetErrorString(err)));
+}
+
+void zeroCudaSync(void* dst, size_t bytes) {
+    cudaError_t err = cudaMemset(dst, 0, bytes);
+    TORCH_CHECK(err == cudaSuccess,
+                c10::str("Failed to zero CUDA staging output: ",
+                          cudaGetErrorString(err)));
+}
+
+void synchronizeCudaDeviceForCpuStaging() {
+    cudaError_t err = cudaDeviceSynchronize();
+    TORCH_CHECK(err == cudaSuccess,
+                c10::str("Failed to synchronize CUDA device before CPU staging: ",
+                          cudaGetErrorString(err)));
+}
+
+at::Tensor makeCpuStagingTensorLike(const at::Tensor& tensor, size_t bytes) {
+    TORCH_CHECK(bytes % tensor.element_size() == 0,
+                "CPU staging reduce buffer is not element aligned.");
+    return at::empty({static_cast<int64_t>(bytes / tensor.element_size())},
+                     tensor.options().device(torch::kCPU));
+}
+
+}  // namespace
+
 std::string MooncakeBackend::hostIp_ = "127.0.0.1";
 // leaky singleton to avoid destructor fiasco problem
 TransferEngine* MooncakeBackend::engine_ = new TransferEngine(true);
@@ -216,6 +255,13 @@ MooncakeBackend::MooncakeBackend(
         engineInitialized_ = true;
     }
     localServerName_ = engine_->getLocalIpAndPort();
+    useCpuStagingForCuda_ = !isCpu_ && engine_->isTcpOnly();
+    if (useCpuStagingForCuda_) {
+        LOG(INFO)
+            << "MooncakeBackend: using CPU staging for CUDA collectives because "
+               "TCP is the only installed transport.";
+    }
+
     // construct local to global rank map
     if (globalRanks.size() == static_cast<size_t>(size)) {
         for (int i = 0; i < size; ++i) {
@@ -233,14 +279,14 @@ MooncakeBackend::MooncakeBackend(
     }
 
     // Register buffers
-    if (isCpu) {
+    if (isCpu || useCpuStagingForCuda_) {
         for (size_t i = 0; i < 2; i++) {
             send_buffer_[i] = malloc(kBufferSize);
             TORCH_CHECK(send_buffer_[i],
                         c10::str("Failed to allocate CPU send buffer"));
 
             int rc = engine_->registerLocalMemory(send_buffer_[i], kBufferSize,
-                                                  location);
+                                                  kWildcardLocation);
             TORCH_CHECK(!rc, REGISTER_BUFFER_ERROR_MSG);
         }
 
@@ -250,7 +296,7 @@ MooncakeBackend::MooncakeBackend(
                         c10::str("Failed to allocate CPU recv buffer"));
 
             int rc = engine_->registerLocalMemory(recv_buffer_[i], kBufferSize,
-                                                  location);
+                                                  kWildcardLocation);
             TORCH_CHECK(!rc, REGISTER_BUFFER_ERROR_MSG);
         }
 
@@ -588,6 +634,22 @@ c10::intrusive_ptr<c10d::Work> MooncakeBackend::allreduce(
                 launchReduceCpu(tensor, pos, realSize, src, numRanks,
                                 opts.reduceOp, meta_->activeRanks);
             });
+    } else if (useCpuStagingForCuda_) {
+        synchronizeCudaDeviceForCpuStaging();
+        auto numRanks = meta_->size;
+        return worker_->putTaskCpu(
+            c10d::OpType::ALLREDUCE, tensorSize, 0, meta_, connection_ctx_,
+            [=](void* dst, size_t pos, size_t realSize) {
+                copyCudaToHostSync(dst, (char*)tensor.data_ptr() + pos,
+                                   realSize);
+            },
+            [=, this](void* src, size_t pos, size_t realSize) {
+                auto reduced = makeCpuStagingTensorLike(tensor, realSize);
+                launchReduceCpu(reduced, 0, realSize, src, numRanks,
+                                opts.reduceOp, meta_->activeRanks);
+                copyHostToCudaSync((char*)tensor.data_ptr() + pos,
+                                   reduced.data_ptr(), realSize);
+            });
     } else {
         auto stream = at::cuda::getCurrentCUDAStream(tensor.device().index());
         return worker_->putTaskCuda(
@@ -623,10 +685,35 @@ c10::intrusive_ptr<c10d::Work> MooncakeBackend::allgather(
             [=](void* dst, size_t pos, size_t realSize) {
                 memcpy(dst, (char*)inputTensor.data_ptr() + pos, realSize);
             },
-            [=](void* src, size_t pos, size_t realSize) {
+            [=, this](void* src, size_t pos, size_t realSize) {
                 for (const auto j : c10::irange(outputTensors_.size())) {
-                    memcpy((char*)outputTensors_[j].data_ptr() + pos,
-                           (char*)src + j * realSize, realSize);
+                    auto* output = (char*)outputTensors_[j].data_ptr() + pos;
+                    if (j < static_cast<size_t>(meta_->size) &&
+                        meta_->activeRanks[j]) {
+                        memcpy(output, (char*)src + j * realSize, realSize);
+                    } else {
+                        memset(output, 0, realSize);
+                    }
+                }
+            });
+    } else if (useCpuStagingForCuda_) {
+        synchronizeCudaDeviceForCpuStaging();
+        return worker_->putTaskCpu(
+            c10d::OpType::ALLGATHER, tensorSize, 0, meta_, connection_ctx_,
+            [=](void* dst, size_t pos, size_t realSize) {
+                copyCudaToHostSync(dst, (char*)inputTensor.data_ptr() + pos,
+                                   realSize);
+            },
+            [=, this](void* src, size_t pos, size_t realSize) {
+                for (const auto j : c10::irange(outputTensors_.size())) {
+                    auto* output = (char*)outputTensors_[j].data_ptr() + pos;
+                    if (j < static_cast<size_t>(meta_->size) &&
+                        meta_->activeRanks[j]) {
+                        copyHostToCudaSync(output, (char*)src + j * realSize,
+                                           realSize);
+                    } else {
+                        zeroCudaSync(output, realSize);
+                    }
                 }
             });
     } else {
@@ -640,12 +727,18 @@ c10::intrusive_ptr<c10d::Work> MooncakeBackend::allgather(
                 cudaMemcpyAsync(dst, (char*)inputTensor.data_ptr() + pos,
                                 realSize, cudaMemcpyDeviceToDevice, enq_stream);
             },
-            [=](void* src, size_t pos, size_t realSize,
-                const at::cuda::CUDAStream& enq_stream) {
+            [=, this](void* src, size_t pos, size_t realSize,
+                      const at::cuda::CUDAStream& enq_stream) {
                 for (const auto j : c10::irange(outputTensors_.size())) {
-                    cudaMemcpyAsync((char*)outputTensors_[j].data_ptr() + pos,
-                                    (char*)src + j * realSize, realSize,
-                                    cudaMemcpyDeviceToDevice, enq_stream);
+                    auto* output = (char*)outputTensors_[j].data_ptr() + pos;
+                    if (j < static_cast<size_t>(meta_->size) &&
+                        meta_->activeRanks[j]) {
+                        cudaMemcpyAsync(output, (char*)src + j * realSize,
+                                        realSize, cudaMemcpyDeviceToDevice,
+                                        enq_stream);
+                    } else {
+                        cudaMemsetAsync(output, 0, realSize, enq_stream);
+                    }
                 }
             });
     }
@@ -664,10 +757,34 @@ c10::intrusive_ptr<c10d::Work> MooncakeBackend::_allgather_base(
             },
             [=, this](void* src, size_t pos, size_t realSize) {
                 for (int j = 0; j < meta_->size; ++j) {
-                    if (!meta_->activeRanks[j]) continue;
-                    memcpy(
-                        (char*)outputBuffer.data_ptr() + j * tensorSize + pos,
-                        (char*)src + j * realSize, realSize);
+                    auto* output =
+                        (char*)outputBuffer.data_ptr() + j * tensorSize + pos;
+                    if (meta_->activeRanks[j]) {
+                        memcpy(output, (char*)src + j * realSize, realSize);
+                    } else {
+                        memset(output, 0, realSize);
+                    }
+                }
+            });
+    } else if (useCpuStagingForCuda_) {
+        synchronizeCudaDeviceForCpuStaging();
+        return worker_->putTaskCpu(
+            c10d::OpType::_ALLGATHER_BASE, tensorSize, 0, meta_,
+            connection_ctx_,
+            [=](void* dst, size_t pos, size_t realSize) {
+                copyCudaToHostSync(dst, (char*)inputBuffer.data_ptr() + pos,
+                                   realSize);
+            },
+            [=, this](void* src, size_t pos, size_t realSize) {
+                for (int j = 0; j < meta_->size; ++j) {
+                    auto* output =
+                        (char*)outputBuffer.data_ptr() + j * tensorSize + pos;
+                    if (meta_->activeRanks[j]) {
+                        copyHostToCudaSync(output, (char*)src + j * realSize,
+                                           realSize);
+                    } else {
+                        zeroCudaSync(output, realSize);
+                    }
                 }
             });
     } else {
@@ -684,11 +801,15 @@ c10::intrusive_ptr<c10d::Work> MooncakeBackend::_allgather_base(
             [=, this](void* src, size_t pos, size_t realSize,
                       const at::cuda::CUDAStream& enq_stream) {
                 for (int j = 0; j < meta_->size; ++j) {
-                    if (!meta_->activeRanks[j]) continue;
-                    cudaMemcpyAsync(
-                        (char*)outputBuffer.data_ptr() + j * tensorSize + pos,
-                        (char*)src + j * realSize, realSize,
-                        cudaMemcpyDeviceToDevice, enq_stream);
+                    auto* output =
+                        (char*)outputBuffer.data_ptr() + j * tensorSize + pos;
+                    if (meta_->activeRanks[j]) {
+                        cudaMemcpyAsync(output, (char*)src + j * realSize,
+                                        realSize, cudaMemcpyDeviceToDevice,
+                                        enq_stream);
+                    } else {
+                        cudaMemsetAsync(output, 0, realSize, enq_stream);
+                    }
                 }
             });
     }
@@ -715,6 +836,28 @@ c10::intrusive_ptr<c10d::Work> MooncakeBackend::_reduce_scatter_base(
                 memset((char*)outputBuffer.data_ptr() + pos, 0, realSize);
                 launchReduceCpu(outputBuffer, pos, realSize, src, numRanks,
                                 opts.reduceOp, meta_->activeRanks);
+            });
+    } else if (useCpuStagingForCuda_) {
+        synchronizeCudaDeviceForCpuStaging();
+        auto numRanks = meta_->size;
+        return worker_->putTaskCpu(
+            c10d::OpType::_REDUCE_SCATTER_BASE, tensorSize, 0, meta_,
+            connection_ctx_,
+            [=, this](void* dst, size_t pos, size_t realSize) {
+                for (int j = 0; j < meta_->size; ++j) {
+                    if (!meta_->activeRanks[j]) continue;
+                    copyCudaToHostSync(
+                        (char*)dst + j * realSize,
+                        (char*)inputBuffer.data_ptr() + j * tensorSize + pos,
+                        realSize);
+                }
+            },
+            [=, this](void* src, size_t pos, size_t realSize) {
+                auto reduced = makeCpuStagingTensorLike(outputBuffer, realSize);
+                launchReduceCpu(reduced, 0, realSize, src, numRanks,
+                                opts.reduceOp, meta_->activeRanks);
+                copyHostToCudaSync((char*)outputBuffer.data_ptr() + pos,
+                                   reduced.data_ptr(), realSize);
             });
     } else {
         auto stream =
@@ -790,7 +933,7 @@ c10::intrusive_ptr<c10d::Work> MooncakeBackend::alltoall(
 }
 c10::intrusive_ptr<c10d::Work> MooncakeBackend::barrier(
     const c10d::BarrierOptions& opts) {
-    if (isCpu_) {
+    if (isCpu_ || useCpuStagingForCuda_) {
         return worker_->putTaskCpu(
             // a non-zero tensorSize is required to ensure the worker task for
             // the barrier is created
@@ -1003,7 +1146,7 @@ void MooncakeBackend::shutdown() {
             engine_->unregisterLocalMemory(recv_buffer_[i]);
             delete[] cpu_sync_send_region_[i];
             delete[] cpu_sync_recv_region_[i];
-            if (isCpu_) {
+            if (isCpu_ || useCpuStagingForCuda_) {
                 free(send_buffer_[i]);
                 free(recv_buffer_[i]);
             } else {

@@ -368,6 +368,10 @@ void launchReduceCpu(at::Tensor dst, size_t pos, size_t realSize, void* src,
         case c10::kBool:
             reduceCpu((bool*)ptr, (bool*)src, num, numRanks, op, activeRanks);
             break;
+        case c10::kBFloat16:
+            reduceCpu((at::BFloat16*)ptr, (at::BFloat16*)src, num, numRanks,
+                      op, activeRanks);
+            break;
         default:
             TORCH_CHECK(false, c10::str("Unsupported reduce dtype: ",
                                         dst.scalar_type()));

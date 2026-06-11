@@ -1,3 +1,6 @@
+import os
+import warnings
+
 import torch
 import torch.distributed as dist
 from typing import Any, Callable, List, Tuple, Optional, Union
@@ -70,23 +73,86 @@ class Buffer:
         self.group_size = group.size()
         self.group = group
         self.num_ep_buffer_bytes = num_ep_buffer_bytes
-        # Get the index of the closest NIC
-        self.backend = self.group
-        preferred_hca = pg.get_preferred_hca(
-            self.group, f"cuda:{torch.cuda.current_device()}"
-        )
-        self.runtime = ep.Buffer(
-            self.rank, self.group_size, num_ep_buffer_bytes, preferred_hca
-        )
+        self.backend = self._resolve_mooncake_backend()
+        self.runtime = None
         # Fallback flag and buffers.
         # Note: `sync_nvlink_ipc_handles()` can mutate C++ `ibgda_disabled_` (True->False when
         # P2P+IPC succeeds for all ranks). We re-evaluate after IPC sync below.
-        self._use_fallback = bool(self.runtime.ibgda_disabled())
+        self._use_fallback = False
         self._fallback_next_combine_buffer: Optional[torch.Tensor] = None
-        self.connect()
+
+        force_fallback = os.environ.get("MOONCAKE_EP_FORCE_FALLBACK", "").lower()
+        if force_fallback in {"1", "true", "yes", "on"}:
+            self._use_fallback = True
+            return
+
+        try:
+            # Get the index of the closest NIC.
+            preferred_hca = self._get_preferred_hca()
+            self.runtime = ep.Buffer(
+                self.rank, self.group_size, num_ep_buffer_bytes, preferred_hca
+            )
+            self._use_fallback = bool(self.runtime.ibgda_disabled())
+            self.connect()
+        except Exception as exc:
+            warnings.warn(
+                "Mooncake EP fast path is unavailable; using Python fallback. "
+                f"Reason: {type(exc).__name__}: {exc}",
+                RuntimeWarning,
+            )
+            self.runtime = None
+            self._use_fallback = True
+
+    def _resolve_mooncake_backend(self):
+        if hasattr(self.group, "_get_backend"):
+            try:
+                return self.group._get_backend(torch.device("cuda"))
+            except Exception:
+                pass
+        return self.group
+
+    def _backend_candidates(self):
+        yield self.group
+        if self.backend is not self.group:
+            yield self.backend
+
+    def _call_with_backend_candidates(self, fn, *args):
+        last_exc = None
+        for backend in self._backend_candidates():
+            try:
+                return fn(backend, *args)
+            except Exception as exc:
+                last_exc = exc
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("No Mooncake backend candidate is available.")
+
+    def _get_preferred_hca(self):
+        from mooncake import pg
+
+        return self._call_with_backend_candidates(
+            pg.get_preferred_hca, f"cuda:{torch.cuda.current_device()}"
+        )
+
+    def _get_active_ranks(self):
+        from mooncake.ep import get_active_ranks
+
+        return self._call_with_backend_candidates(get_active_ranks)
+
+    def _effective_active_ranks(self, active_ranks: Optional[torch.Tensor], device: torch.device):
+        """Combine caller-provided ElasticEP mask with Mooncake backend liveness."""
+        backend_active = self._get_active_ranks().to(device=device, dtype=torch.int32)
+        if active_ranks is None or active_ranks.numel() != backend_active.numel():
+            return backend_active
+        caller_active = active_ranks.to(device=device, dtype=torch.int32)
+        return ((caller_active != 0) & (backend_active != 0)).to(torch.int32)
     
     def connect(self, is_update: bool = False):
         from mooncake import ep
+
+        if self.runtime is None:
+            self._use_fallback = True
+            return
 
         if not self._use_fallback:
             (raddr, rkey) = self.runtime.get_mr_info()
@@ -151,7 +217,7 @@ class Buffer:
                 interface_ids = torch.cat(interface_ids).tolist()
 
                 from mooncake.ep import get_active_ranks
-                active_ranks_mask = get_active_ranks(self.backend).tolist()
+                active_ranks_mask = self._get_active_ranks().tolist()
                 self.runtime.sync_roce(
                     raddrs, rkeys, remote_qpns, subnet_prefixes, interface_ids,
                     active_ranks_mask
@@ -173,7 +239,7 @@ class Buffer:
                 remote_lids = torch.cat(remote_lids).tolist()
 
                 from mooncake.ep import get_active_ranks
-                active_ranks_mask = get_active_ranks(self.backend).tolist()
+                active_ranks_mask = self._get_active_ranks().tolist()
                 self.runtime.sync_ib(raddrs, rkeys, remote_qpns, remote_lids,
                                      active_ranks_mask)
 
@@ -190,7 +256,7 @@ class Buffer:
             dist.all_gather(handles, local_handle_tensor, self.group)
             remote_handles = [h.tolist() for h in handles]
             from mooncake.ep import get_active_ranks
-            active_ranks_mask = get_active_ranks(self.backend).tolist()
+            active_ranks_mask = self._get_active_ranks().tolist()
             self.runtime.sync_nvlink_ipc_handles(remote_handles,
                                                  active_ranks_mask)
         except Exception as e:
@@ -261,16 +327,17 @@ class Buffer:
             ) = self._fallback_dispatch(
                 x,
                 topk_idx,
+                active_ranks,
                 num_max_dispatch_tokens_per_rank,
                 num_experts,
                 use_fp8,
                 return_recv_hook,
             )
-            backend_active_ranks = get_active_ranks(self.backend).to(
+            effective_active_ranks = self._effective_active_ranks(active_ranks, active_ranks.device).to(
                 device=active_ranks.device, dtype=active_ranks.dtype
             )
-            if active_ranks.numel() == backend_active_ranks.numel():
-                active_ranks.copy_(backend_active_ranks)
+            if active_ranks.numel() == effective_active_ranks.numel():
+                active_ranks.copy_(effective_active_ranks)
         else:
             (
                 packed_recv_x,
@@ -343,6 +410,7 @@ class Buffer:
                 x,
                 topk_idx,
                 topk_weights,
+                active_ranks,
                 src_info,
                 layout_range,
                 num_max_dispatch_tokens_per_rank,
@@ -351,11 +419,11 @@ class Buffer:
                 return_recv_hook,
                 out,
             )
-            backend_active_ranks = get_active_ranks(self.backend).to(
+            effective_active_ranks = self._effective_active_ranks(active_ranks, active_ranks.device).to(
                 device=active_ranks.device, dtype=active_ranks.dtype
             )
-            if active_ranks.numel() == backend_active_ranks.numel():
-                active_ranks.copy_(backend_active_ranks)
+            if active_ranks.numel() == effective_active_ranks.numel():
+                active_ranks.copy_(effective_active_ranks)
         else:
             combined_x, event, hook = self.runtime.combine(
                 x,
@@ -428,19 +496,46 @@ class Buffer:
     @staticmethod
     def _fp8_cast(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         assert x.dim() == 2 and x.size(1) % 128 == 0
-        m, n = x.shape
-        x_view = x.view(m, -1, 128)
-        x_amax = x_view.abs().float().amax(dim=2).view(m, -1).clamp(1e-4)
-        x_fp8 = (
-            (x_view * (448.0 / x_amax.unsqueeze(2))).to(torch.float8_e4m3fn).view(m, n)
+        scale_multiplier = float(
+            os.environ.get("MOONCAKE_EP_FP8_SCALE_MULTIPLIER", "1.0")
         )
-        x_scales = (x_amax / 448.0).view(m, -1)
-        return x_fp8, x_scales
+        try:
+            from sglang.srt.layers.quantization.fp8_kernel import (
+                sglang_per_token_group_quant_8bit,
+            )
+
+            enable_v2_raw = os.environ.get("MOONCAKE_EP_FP8_CAST_ENABLE_V2", "1").lower()
+            enable_v2 = enable_v2_raw not in {"0", "false", "no", "off"}
+            x_fp8, x_scales = sglang_per_token_group_quant_8bit(
+                x=x.contiguous(),
+                group_size=128,
+                dst_dtype=torch.float8_e4m3fn,
+                column_major_scales=True,
+                scale_tma_aligned=True,
+                scale_ue8m0=False,
+                enable_v2=enable_v2,
+            )
+            if scale_multiplier != 1.0:
+                x_scales = x_scales * scale_multiplier
+            return x_fp8, x_scales
+        except Exception:
+            m, n = x.shape
+            x_view = x.view(m, -1, 128)
+            x_amax = x_view.abs().float().amax(dim=2).view(m, -1)
+            x_scales = (x_amax / 448.0) * scale_multiplier
+            x_inv_scale = torch.where(
+                x_scales > 0, 1.0 / x_scales, torch.zeros_like(x_scales)
+            )
+            x_fp8 = (
+                (x_view * x_inv_scale.unsqueeze(2)).to(torch.float8_e4m3fn).view(m, n)
+            )
+            return x_fp8, x_scales.view(m, -1)
 
     def _fallback_dispatch(
         self,
         x: torch.Tensor,
         topk_idx: torch.Tensor,
+        active_ranks: Optional[torch.Tensor],
         num_max_dispatch_tokens_per_rank: int,
         num_experts: int,
         use_fp8: bool,
@@ -456,21 +551,42 @@ class Buffer:
 
             # Gather sizes first to handle variable num_tokens per rank
             num_tokens_tensor = torch.tensor(
-                [num_tokens], dtype=torch.int64, device=x.device
+                [num_tokens], dtype=torch.int32, device=x.device
             )
             num_tokens_list = [
-                torch.empty(1, dtype=torch.int64, device=x.device)
+                torch.empty(1, dtype=torch.int32, device=x.device)
                 for _ in range(num_ranks)
             ]
             dist.all_gather(num_tokens_list, num_tokens_tensor, group=self.group)
-            num_tokens_per_rank = [t.item() for t in num_tokens_list]
-            backend_active_ranks = get_active_ranks(self.backend).tolist()
+            num_tokens_per_rank = [int(t.item()) for t in num_tokens_list]
+            invalid_active_counts = [
+                i
+                for i, v in enumerate(num_tokens_per_rank)
+                if v < 0 or v > num_max_dispatch_tokens_per_rank
+            ]
+            if invalid_active_counts:
+                effective_active_ranks = self._effective_active_ranks(
+                    active_ranks, x.device
+                ).tolist()
+            else:
+                effective_active_ranks = [1] * num_ranks
+            recovering_from_rank_fault = any(v == 0 for v in effective_active_ranks)
             for i in range(num_ranks):
-                if backend_active_ranks[i] == 0:
+                if effective_active_ranks[i] == 0:
                     num_tokens_per_rank[i] = 0
+            if invalid_active_counts and not recovering_from_rank_fault:
+                raise RuntimeError(
+                    f"Invalid fallback dispatch token counts: {num_tokens_per_rank}, "
+                    f"limit={num_max_dispatch_tokens_per_rank}"
+                )
+            for i in invalid_active_counts:
+                num_tokens_per_rank[i] = 0
             max_num_tokens = max(num_tokens_per_rank)
 
-            # Pad inputs to max_num_tokens for all_gather (all ranks must have same shape)
+            # Pad inputs to max_num_tokens for all_gather (all ranks must have same shape).
+            # The no-HCA Mooncake CPU-staging collective path has shown int64 metadata
+            # corruption; expert IDs fit in int32, so gather routing metadata as int32.
+            topk_idx_i32 = topk_idx.to(torch.int32)
             if num_tokens < max_num_tokens:
                 pad_size = max_num_tokens - num_tokens
                 x_padded = torch.cat(
@@ -482,16 +598,16 @@ class Buffer:
                 )
                 topk_padded = torch.cat(
                     [
-                        topk_idx,
+                        topk_idx_i32,
                         torch.full(
-                            (pad_size, k), -1, dtype=topk_idx.dtype, device=x.device
+                            (pad_size, k), -1, dtype=torch.int32, device=x.device
                         ),
                     ],
                     dim=0,
                 )
             else:
                 x_padded = x
-                topk_padded = topk_idx
+                topk_padded = topk_idx_i32
 
             num_max_dispatch_tokens = num_ranks * num_max_dispatch_tokens_per_rank
 
@@ -501,7 +617,7 @@ class Buffer:
             )
             dist.all_gather_into_tensor(all_x, x_padded, group=self.group)
             all_topk = torch.empty(
-                (num_ranks, max_num_tokens, k), dtype=topk_idx.dtype, device=x.device
+                (num_ranks, max_num_tokens, k), dtype=torch.int32, device=x.device
             )
             dist.all_gather_into_tensor(all_topk, topk_padded, group=self.group)
 
@@ -626,6 +742,12 @@ class Buffer:
                         device=x.device,
                     )
                 )
+                # Match DeepEP low_latency_dispatch: logical shape is
+                # [local_experts, tokens, hidden / 128], with scales laid out
+                # column-major over tokens for DeepGEMM/TMA consumers.
+                packed_recv_x_scales = (
+                    packed_recv_x_scales.transpose(1, 2).contiguous().transpose(1, 2)
+                )
             else:
                 packed_recv_x = (
                     torch.stack(recv_x_list, dim=0)
@@ -662,6 +784,7 @@ class Buffer:
         x: torch.Tensor,
         topk_idx: torch.Tensor,
         topk_weights: torch.Tensor,
+        active_ranks: Optional[torch.Tensor],
         src_info: torch.Tensor,
         layout_range: torch.Tensor,
         num_max_dispatch_tokens_per_rank: int,
@@ -682,32 +805,39 @@ class Buffer:
 
             # Gather sizes first to handle variable num_tokens per rank
             num_tokens_tensor = torch.tensor(
-                [num_tokens], dtype=torch.int64, device=topk_idx.device
+                [num_tokens], dtype=torch.int32, device=topk_idx.device
             )
             num_tokens_list = [
-                torch.empty(1, dtype=torch.int64, device=topk_idx.device)
+                torch.empty(1, dtype=torch.int32, device=topk_idx.device)
                 for _ in range(num_ranks)
             ]
             dist.all_gather(num_tokens_list, num_tokens_tensor, group=self.group)
-            num_tokens_per_rank = [t.item() for t in num_tokens_list]
-            backend_active_ranks = get_active_ranks(self.backend).tolist()
+            num_tokens_per_rank = [int(t.item()) for t in num_tokens_list]
+            effective_active_ranks = self._effective_active_ranks(active_ranks, x.device).tolist()
             for i in range(num_ranks):
-                if backend_active_ranks[i] == 0:
+                if effective_active_ranks[i] == 0:
                     num_tokens_per_rank[i] = 0
+            if any(v < 0 or v > num_max_dispatch_tokens_per_rank for v in num_tokens_per_rank):
+                raise RuntimeError(
+                    f"Invalid fallback combine token counts for active ranks: "
+                    f"{num_tokens_per_rank}, limit={num_max_dispatch_tokens_per_rank}"
+                )
             max_num_tokens = max(num_tokens_per_rank)
 
-            # Gather routing info across ranks to fetch per-token weights
+            # Gather routing info across ranks to fetch per-token weights.
+            # Keep routing metadata int32 for no-HCA Mooncake CPU-staging collectives.
             k = topk_idx.size(1)
+            topk_idx_i32 = topk_idx.to(torch.int32)
             # Pad to max_num_tokens for all_gather
             if num_tokens < max_num_tokens:
                 pad_size = max_num_tokens - num_tokens
                 topk_padded = torch.cat(
                     [
-                        topk_idx,
+                        topk_idx_i32,
                         torch.full(
                             (pad_size, k),
                             -1,
-                            dtype=topk_idx.dtype,
+                            dtype=torch.int32,
                             device=topk_idx.device,
                         ),
                     ],
@@ -725,12 +855,12 @@ class Buffer:
                     dim=0,
                 )
             else:
-                topk_padded = topk_idx
+                topk_padded = topk_idx_i32
                 topk_w_padded = topk_weights
 
             all_topk_idx = torch.empty(
                 (num_ranks, max_num_tokens, k),
-                dtype=topk_idx.dtype,
+                dtype=torch.int32,
                 device=topk_idx.device,
             )
             dist.all_gather_into_tensor(all_topk_idx, topk_padded, group=self.group)

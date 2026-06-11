@@ -72,8 +72,14 @@ void MooncakeWorker::startWorker() {
             cudaSetDevice(cuda_device_index_);
         }
         std::atomic<WorkerTaskStatus> task_status[kNumTasks_];
+        for (auto& status : task_status) {
+            status.store(IDLE, std::memory_order_relaxed);
+        }
         using clock = std::chrono::high_resolution_clock;
         clock::time_point activeTime[kNumTasks_];
+        clock::time_point confirmedFailureTime[kNumTasks_];
+        bool confirmedFailure[kNumTasks_]{};
+        int confirmedFailedRank[kNumTasks_]{};
         size_t rankToTaskId[kNumTasks_][kMaxNumRanks];
         while (running_) {
             PAUSE();
@@ -91,6 +97,8 @@ void MooncakeWorker::startWorker() {
                                      group->rank != task.broadcastRoot) ||
                                     task.opType == c10d::OpType::BARRIER;
                 if (task_status[i].load(std::memory_order_acquire) == IDLE) {
+                    confirmedFailure[i] = false;
+                    confirmedFailedRank[i] = -1;
                     const auto submit_sequence = task.submitSequence;
                     if (skipTransfer) {
                         submitted_task_sequence_[i].store(
@@ -207,6 +215,11 @@ void MooncakeWorker::startWorker() {
                                     group->peerConnected[j] = false;
                                     group->activeRanks[j] = false;
                                     group->activeRanksTensor[j] = 0;
+                                    if (!confirmedFailure[i]) {
+                                        confirmedFailureTime[i] = clock::now();
+                                    }
+                                    confirmedFailure[i] = true;
+                                    confirmedFailedRank[i] = j;
                                 } else {
                                     batch_done = false;
                                     break;
@@ -215,6 +228,16 @@ void MooncakeWorker::startWorker() {
                         }
                     }
 
+                    if (!batch_done && confirmedFailure[i] &&
+                        clock::now() - confirmedFailureTime[i] >
+                            std::chrono::milliseconds(100)) {
+                        LOG(WARNING)
+                            << "Rank " << group->rank
+                            << " completing damaged transfer phase after "
+                               "confirmed peer failure, op "
+                            << (int)task.opType;
+                        batch_done = true;
+                    }
                     if (!batch_done) {
                         continue;
                     }
@@ -231,6 +254,9 @@ void MooncakeWorker::startWorker() {
 
                     auto source_ptr = (int32_t*)group->segmentInfos[group->rank]
                                           .send_sync[task.bufferOffset];
+                    *source_ptr = confirmedFailure[i]
+                                      ? -(confirmedFailedRank[i] + 1)
+                                      : 1;
 
                     for (size_t j = 0; j < kMaxNumRanks; ++j) {
                         rankToTaskId[i][j] = kInvalidTaskId;
@@ -240,7 +266,6 @@ void MooncakeWorker::startWorker() {
                         if (!group->activeRanks[j]) {
                             continue;
                         }
-                        *source_ptr = 1;
                         rankToTaskId[i][j] = entries.size();
                         entries.push_back(TransferRequest{
                             .opcode = TransferRequest::WRITE,
@@ -260,6 +285,7 @@ void MooncakeWorker::startWorker() {
                 } else if (task_status[i].load(std::memory_order_acquire) ==
                            SIGNALED_1) {
                     bool task_done = true;
+                    bool resignal_needed = false;
                     auto signal_ptr = (int32_t*)group->segmentInfos[group->rank]
                                           .recv_sync[task.bufferOffset];
 
@@ -278,7 +304,31 @@ void MooncakeWorker::startWorker() {
                         }
                         group->engine->getTransferStatus(
                             task.batchID, rankToTaskId[i][j], status);
-                        if (signal_ptr[j] != 1 ||
+
+                        const int32_t signal = signal_ptr[j];
+                        if (signal < 0) {
+                            const int failed_rank = -signal - 1;
+                            if (failed_rank >= 0 &&
+                                failed_rank < group->size &&
+                                group->activeRanks[failed_rank]) {
+                                LOG(ERROR)
+                                    << "Rank " << group->rank
+                                    << " learned peer " << failed_rank
+                                    << " is broken from rank " << j
+                                    << " during syncing op "
+                                    << (int)task.opType;
+                                group->peerConnected[failed_rank] = false;
+                                group->activeRanks[failed_rank] = false;
+                                group->activeRanksTensor[failed_rank] = 0;
+                                if (!confirmedFailure[i]) {
+                                    confirmedFailureTime[i] = now;
+                                }
+                                confirmedFailure[i] = true;
+                                confirmedFailedRank[i] = failed_rank;
+                            }
+                        }
+
+                        if (signal == 0 ||
                             status.s != TransferStatusEnum::COMPLETED) {
                             if (status.s == TransferStatusEnum::FAILED ||
                                 (j != group->rank &&
@@ -296,15 +346,70 @@ void MooncakeWorker::startWorker() {
                                 group->peerConnected[j] = false;
                                 group->activeRanks[j] = false;
                                 group->activeRanksTensor[j] = 0;
+                                if (!confirmedFailure[i]) {
+                                    confirmedFailureTime[i] = now;
+                                }
+                                confirmedFailure[i] = true;
+                                confirmedFailedRank[i] = j;
+                                resignal_needed = true;
                             } else {
                                 task_done = false;
                                 break;
                             }
                         }
                     }
+
+                    if (resignal_needed) {
+                        auto s = group->engine->freeBatchID(task.batchID);
+                        if (!s.ok()) {
+                            LOG(WARNING)
+                                << "BatchID leaked before failure resignal: "
+                                << s.message();
+                        }
+                        auto source_ptr =
+                            (int32_t*)group->segmentInfos[group->rank]
+                                .send_sync[task.bufferOffset];
+                        *source_ptr = -(confirmedFailedRank[i] + 1);
+                        for (size_t j = 0; j < kMaxNumRanks; ++j) {
+                            rankToTaskId[i][j] = kInvalidTaskId;
+                        }
+                        std::vector<TransferRequest> entries;
+                        for (int j = 0; j < group->size; ++j) {
+                            if (!group->activeRanks[j]) {
+                                continue;
+                            }
+                            rankToTaskId[i][j] = entries.size();
+                            entries.push_back(TransferRequest{
+                                .opcode = TransferRequest::WRITE,
+                                .source = (void*)source_ptr,
+                                .target_id = group->segmentIDs[j],
+                                .target_offset =
+                                    group->segmentInfos[j]
+                                        .recv_sync[task.bufferOffset] +
+                                    group->rank * sizeof(int32_t),
+                                .length = sizeof(int32_t),
+                            });
+                        }
+                        task.batchID =
+                            group->engine->allocateBatchID(entries.size());
+                        group->engine->submitTransfer(task.batchID, entries);
+                        activeTime[i] = clock::now();
+                        continue;
+                    }
+
                     if (diff.count() > kPingTimeoutMicroseconds_) {
                         // reset timer
                         activeTime[i] = clock::now();
+                    }
+                    if (!task_done && confirmedFailure[i] &&
+                        now - confirmedFailureTime[i] >
+                            std::chrono::milliseconds(100)) {
+                        LOG(WARNING)
+                            << "Rank " << group->rank
+                            << " completing damaged sync phase after confirmed "
+                               "peer failure, op "
+                            << (int)task.opType;
+                        task_done = true;
                     }
                     if (task_done) {
                         for (int j = 0; j < group->size; ++j) {

@@ -225,6 +225,7 @@ class MooncakeBackend final : public ::c10d::ProcessGroup {
     static TransferEngine* externalEngine_;
     const c10::intrusive_ptr<MooncakeBackendOptions> options_;
     bool isCpu_{false};
+    bool useCpuStagingForCuda_{false};
     static std::string hostIp_;
     void* send_buffer_[2];
     void* recv_buffer_[2];
