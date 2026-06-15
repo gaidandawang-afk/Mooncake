@@ -564,12 +564,9 @@ class Buffer:
                 for i, v in enumerate(num_tokens_per_rank)
                 if v < 0 or v > num_max_dispatch_tokens_per_rank
             ]
-            if invalid_active_counts:
-                effective_active_ranks = self._effective_active_ranks(
-                    active_ranks, x.device
-                ).tolist()
-            else:
-                effective_active_ranks = [1] * num_ranks
+            effective_active_ranks = self._effective_active_ranks(
+                active_ranks, x.device
+            ).tolist()
             recovering_from_rank_fault = any(v == 0 for v in effective_active_ranks)
             for i in range(num_ranks):
                 if effective_active_ranks[i] == 0:
