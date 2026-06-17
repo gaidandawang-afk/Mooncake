@@ -554,7 +554,7 @@ class Buffer:
                 [num_tokens], dtype=torch.int32, device=x.device
             )
             num_tokens_list = [
-                torch.empty(1, dtype=torch.int32, device=x.device)
+                torch.zeros(1, dtype=torch.int32, device=x.device)
                 for _ in range(num_ranks)
             ]
             dist.all_gather(num_tokens_list, num_tokens_tensor, group=self.group)
@@ -808,7 +808,7 @@ class Buffer:
                 [num_tokens], dtype=torch.int32, device=topk_idx.device
             )
             num_tokens_list = [
-                torch.empty(1, dtype=torch.int32, device=topk_idx.device)
+                torch.zeros(1, dtype=torch.int32, device=topk_idx.device)
                 for _ in range(num_ranks)
             ]
             dist.all_gather(num_tokens_list, num_tokens_tensor, group=self.group)
