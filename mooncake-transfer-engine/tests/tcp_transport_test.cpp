@@ -148,6 +148,7 @@ TEST_F(TCPTransportTest, Writetest) {
 
 TEST_F(TCPTransportTest, WriteAndReadtest) {
     const size_t kDataLength = 4096000;
+    const size_t kRemoteOffset = 2 * kDataLength;
     void *addr = nullptr;
     const size_t ram_buffer_size = 1ull << 30;
     // disable topology auto discovery for testing.
@@ -176,7 +177,7 @@ TEST_F(TCPTransportTest, WriteAndReadtest) {
         entry.length = kDataLength;
         entry.source = (uint8_t *)(addr);
         entry.target_id = segment_id;
-        entry.target_offset = remote_base;
+        entry.target_offset = remote_base + kRemoteOffset;
         s = engine->submitTransfer(batch_id, {entry});
         LOG_ASSERT(s.ok());
         bool completed = false;
@@ -190,6 +191,8 @@ TEST_F(TCPTransportTest, WriteAndReadtest) {
         s = engine->freeBatchID(batch_id);
         ASSERT_EQ(s, Status::OK());
     }
+    LOG_ASSERT(0 == memcmp((uint8_t *)(addr),
+                           (uint8_t *)(addr) + kRemoteOffset, kDataLength));
 
     {
         auto batch_id = engine->allocateBatchID(1);
@@ -200,7 +203,7 @@ TEST_F(TCPTransportTest, WriteAndReadtest) {
         entry.length = kDataLength;
         entry.source = (uint8_t *)(addr) + kDataLength;
         entry.target_id = segment_id;
-        entry.target_offset = remote_base;
+        entry.target_offset = remote_base + kRemoteOffset;
         s = engine->submitTransfer(batch_id, {entry});
         LOG_ASSERT(s.ok());
         bool completed = false;
@@ -220,6 +223,7 @@ TEST_F(TCPTransportTest, WriteAndReadtest) {
 
 TEST_F(TCPTransportTest, WriteAndRead2test) {
     const size_t kDataLength = 4096000;
+    const size_t kRemoteOffset = 2 * kDataLength;
     void *addr = nullptr;
     const size_t ram_buffer_size = 1ull << 30;
     // disable topology auto discovery for testing.
@@ -249,7 +253,7 @@ TEST_F(TCPTransportTest, WriteAndRead2test) {
         entry.length = kDataLength;
         entry.source = (uint8_t *)(addr);
         entry.target_id = segment_id;
-        entry.target_offset = remote_base;
+        entry.target_offset = remote_base + kRemoteOffset;
         s = engine->submitTransfer(batch_id, {entry});
         LOG_ASSERT(s.ok());
         bool completed = false;
@@ -263,6 +267,8 @@ TEST_F(TCPTransportTest, WriteAndRead2test) {
         s = engine->freeBatchID(batch_id);
         ASSERT_EQ(s, Status::OK());
     }
+    LOG_ASSERT(0 == memcmp((uint8_t *)(addr),
+                           (uint8_t *)(addr) + kRemoteOffset, kDataLength));
 
     {
         auto batch_id = engine->allocateBatchID(1);
@@ -272,7 +278,7 @@ TEST_F(TCPTransportTest, WriteAndRead2test) {
         entry.length = kDataLength;
         entry.source = (uint8_t *)(addr) + kDataLength;
         entry.target_id = segment_id;
-        entry.target_offset = remote_base;
+        entry.target_offset = remote_base + kRemoteOffset;
         s = engine->submitTransfer(batch_id, {entry});
         LOG_ASSERT(s.ok());
         bool completed = false;
@@ -299,7 +305,7 @@ TEST_F(TCPTransportTest, WriteAndRead2test) {
         entry.length = kDataLength;
         entry.source = (uint8_t *)(addr);
         entry.target_id = segment_id;
-        entry.target_offset = remote_base;
+        entry.target_offset = remote_base + kRemoteOffset;
         s = engine->submitTransfer(batch_id, {entry});
         LOG_ASSERT(s.ok());
         bool completed = false;
@@ -313,6 +319,8 @@ TEST_F(TCPTransportTest, WriteAndRead2test) {
         s = engine->freeBatchID(batch_id);
         ASSERT_EQ(s, Status::OK());
     }
+    LOG_ASSERT(0 == memcmp((uint8_t *)(addr),
+                           (uint8_t *)(addr) + kRemoteOffset, kDataLength));
 
     {
         auto batch_id = engine->allocateBatchID(1);
@@ -322,7 +330,7 @@ TEST_F(TCPTransportTest, WriteAndRead2test) {
         entry.length = kDataLength;
         entry.source = (uint8_t *)(addr) + kDataLength;
         entry.target_id = segment_id;
-        entry.target_offset = remote_base;
+        entry.target_offset = remote_base + kRemoteOffset;
         s = engine->submitTransfer(batch_id, {entry});
         LOG_ASSERT(s.ok());
         bool completed = false;

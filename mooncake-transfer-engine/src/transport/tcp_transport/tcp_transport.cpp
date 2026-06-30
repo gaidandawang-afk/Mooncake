@@ -37,6 +37,7 @@
 namespace mooncake {
 using tcpsocket = asio::ip::tcp::socket;
 const static size_t kDefaultBufferSize = 65536;
+const static uint8_t kWriteCompletionAck = 0xA5;
 
 struct SessionHeader {
     uint64_t size;
@@ -68,6 +69,7 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
     SessionHeader header_;
     uint64_t total_transferred_bytes_;
     char* local_buffer_;
+    uint8_t completion_ack_ = kWriteCompletionAck;
     std::function<void(TransferStatusEnum)> on_finalize_;
     std::mutex session_mutex_;
 
@@ -173,9 +175,7 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
         size_t buffer_size =
             std::min(kDefaultBufferSize, size - total_transferred_bytes_);
         if (buffer_size == 0) {
-            session_mutex_.unlock();
-            // Transfer complete, wait for next request on this connection
-            start();
+            writeCompletionAck();
             return;
         }
 
@@ -240,6 +240,27 @@ struct ServerSession : public std::enable_shared_from_this<ServerSession> {
                 readBody();
             });
     }
+
+    void writeCompletionAck() {
+        auto self(shared_from_this());
+        completion_ack_ = kWriteCompletionAck;
+        asio::async_write(
+            *socket_, asio::buffer(&completion_ack_, sizeof(completion_ack_)),
+            [this, self](const asio::error_code& ec, std::size_t len) {
+                if (ec || len != sizeof(completion_ack_)) {
+                    LOG(WARNING)
+                        << "ServerSession::writeCompletionAck failed. Error: "
+                        << ec.message() << " (value: " << ec.value() << ")"
+                        << ", bytes written: " << len;
+                    session_mutex_.unlock();
+                    return;
+                }
+
+                session_mutex_.unlock();
+                // The remote writer can only report completion after this ack.
+                start();
+            });
+    }
 };
 
 // Client-side session: initiates one transfer request
@@ -252,6 +273,7 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
     SessionHeader header_;
     uint64_t total_transferred_bytes_;
     char* local_buffer_;
+    uint8_t completion_ack_ = 0;
     std::function<void(TransferStatusEnum)> on_finalize_;
     std::function<void()> on_complete_;  // Callback when transfer completes
     std::mutex session_mutex_;
@@ -374,9 +396,7 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
         size_t buffer_size =
             std::min(kDefaultBufferSize, size - total_transferred_bytes_);
         if (buffer_size == 0) {
-            if (on_finalize_) on_finalize_(TransferStatusEnum::COMPLETED);
-            session_mutex_.unlock();
-            if (on_complete_) on_complete_();
+            readCompletionAck();
             return;
         }
 
@@ -428,6 +448,30 @@ struct ClientSession : public std::enable_shared_from_this<ClientSession> {
                 }
                 total_transferred_bytes_ += transferred_bytes;
                 writeBody();
+            });
+    }
+
+    void readCompletionAck() {
+        auto self(shared_from_this());
+        asio::async_read(
+            *socket_, asio::buffer(&completion_ack_, sizeof(completion_ack_)),
+            [this, self](const asio::error_code& ec, std::size_t len) {
+                const bool valid_ack =
+                    !ec && len == sizeof(completion_ack_) &&
+                    completion_ack_ == kWriteCompletionAck;
+                if (!valid_ack) {
+                    LOG(ERROR)
+                        << "ClientSession::readCompletionAck failed. Error: "
+                        << ec.message() << " (value: " << ec.value() << ")"
+                        << ", bytes read: " << len
+                        << ", ack: " << static_cast<int>(completion_ack_);
+                    if (on_finalize_)
+                        on_finalize_(TransferStatusEnum::FAILED);
+                } else if (on_finalize_) {
+                    on_finalize_(TransferStatusEnum::COMPLETED);
+                }
+                session_mutex_.unlock();
+                if (on_complete_) on_complete_();
             });
     }
 };
