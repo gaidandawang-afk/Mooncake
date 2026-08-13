@@ -441,74 +441,16 @@ Status IntraNodeNvlinkTransport::submitTransfer(
 
     size_t task_id = batch_desc.task_list.size();
     batch_desc.task_list.resize(task_id + entries.size());
-
-    // Get per-device transfer stream for the source buffer's device.
-    CudaStreamEntry stream_entry =
-        getStreamForRequest(entries.empty() ? nullptr : entries[0].source);
-    cudaStream_t stream = stream_entry.stream;
-    if (!stream) return Status::Context("Failed to create NVLink CUDA stream");
-    // Synchronize with caller's GPU work via cudaEventSynchronize
-    // (CPU-blocking) to avoid expensive cross-device cudaStreamWaitEvent on
-    // non-NVIDIA GPUs.
-    cudaEvent_t sync_event = getCallerSyncEvent();
-    cudaError_t sync_err = cudaEventRecord(sync_event, cudaStreamPerThread);
-    if (sync_err != cudaSuccess) {
-        LOG(ERROR) << "IntraNodeNvlinkTransport: cudaEventRecord failed: "
-                   << cudaGetErrorString(sync_err);
-        return Status::Context("cudaEventRecord failed: " +
-                               std::string(cudaGetErrorString(sync_err)));
-    }
-    sync_err = cudaEventSynchronize(sync_event);
-    if (sync_err != cudaSuccess) {
-        LOG(ERROR) << "IntraNodeNvlinkTransport: cudaEventSynchronize failed: "
-                   << cudaGetErrorString(sync_err);
-        return Status::Context("cudaEventSynchronize failed: " +
-                               std::string(cudaGetErrorString(sync_err)));
-    }
-
-    // Phase 1: Prepare slices and collect memcpy parameters
-    std::vector<void *> dsts, srcs;
-    std::vector<size_t> sizes;
-    std::vector<Slice *> slices;
-
+    std::vector<TransferTask *> task_list;
+    task_list.reserve(entries.size());
     for (auto &request : entries) {
         TransferTask &task = batch_desc.task_list[task_id];
         ++task_id;
-        uint64_t dest_addr = request.target_offset;
-        if (request.target_id != LOCAL_SEGMENT_ID) {
-            int rc = relocateSharedMemoryAddress(dest_addr, request.length,
-                                                 request.target_id);
-            if (rc) return Status::Memory("device memory not registered");
-        }
-        task.total_bytes = request.length;
-        Slice *slice = getSliceCache().allocate();
-        slice->source_addr = (char *)request.source;
-        slice->local.dest_addr = (char *)dest_addr;
-        slice->length = request.length;
-        slice->opcode = request.opcode;
-        slice->task = &task;
-        slice->target_id = request.target_id;
-        slice->status = Slice::PENDING;
-        slice->ts = getCurrentTimeInNano();
-        task.slice_list.push_back(slice);
-        __sync_fetch_and_add(&task.slice_count, 1);
-
-        void *src = (request.opcode == TransferRequest::READ)
-                        ? (void *)slice->local.dest_addr
-                        : (void *)slice->source_addr;
-        void *dst = (request.opcode == TransferRequest::READ)
-                        ? slice->source_addr
-                        : (void *)slice->local.dest_addr;
-        srcs.push_back(src);
-        dsts.push_back(dst);
-        sizes.push_back(slice->length);
-        slices.push_back(slice);
+        task.batch_id = batch_id;
+        task.request = &request;
+        task_list.push_back(&task);
     }
-
-    // Phase 2: Submit all memcpy operations
-    submitBatchMemcpy(slices, srcs, dsts, sizes, stream);
-
-    return Status::OK();
+    return submitTransferTask(task_list);
 }
 
 Status IntraNodeNvlinkTransport::getTransferStatus(BatchID batch_id,
@@ -561,16 +503,47 @@ Status IntraNodeNvlinkTransport::getTransferStatus(BatchID batch_id,
 
 Status IntraNodeNvlinkTransport::submitTransferTask(
     const std::vector<TransferTask *> &task_list) {
+    // A synchronous setup error still has to leave every task in a terminal
+    // state. Callers poll getTransferStatus() after submission, and a task with
+    // no slices would otherwise satisfy 0 == 0 and be reported COMPLETED.
+    // This mirrors RdmaTransport's failure semantics.
+    auto fail_all_tasks = [&]() {
+        for (auto *task : task_list) {
+            assert(task);
+            bool has_slice = false;
+            for (auto *slice : task->slice_list) {
+                if (!slice) continue;
+                has_slice = true;
+                if (slice->status == Slice::PENDING) slice->markFailed();
+            }
+            if (has_slice) continue;
+
+            Slice *slice = getSliceCache().allocate();
+            assert(slice);
+            slice->source_addr = nullptr;
+            slice->length = 0;
+            slice->task = task;
+            slice->status = Slice::PENDING;
+            task->slice_list.push_back(slice);
+            __sync_fetch_and_add(&task->slice_count, 1);
+            slice->markFailed();
+        }
+    };
+
     // Get per-device transfer stream. See submitTransfer() for rationale.
     CudaStreamEntry stream_entry = getStreamForRequest(
         task_list.empty() ? nullptr : task_list[0]->request->source);
     cudaStream_t stream = stream_entry.stream;
-    if (!stream) return Status::Context("Failed to create NVLink CUDA stream");
+    if (!stream) {
+        fail_all_tasks();
+        return Status::Context("Failed to create NVLink CUDA stream");
+    }
     cudaEvent_t sync_event = getCallerSyncEvent();
     cudaError_t sync_err = cudaEventRecord(sync_event, cudaStreamPerThread);
     if (sync_err != cudaSuccess) {
         LOG(ERROR) << "IntraNodeNvlinkTransport: cudaEventRecord failed: "
                    << cudaGetErrorString(sync_err);
+        fail_all_tasks();
         return Status::Context("cudaEventRecord failed: " +
                                std::string(cudaGetErrorString(sync_err)));
     }
@@ -578,6 +551,7 @@ Status IntraNodeNvlinkTransport::submitTransferTask(
     if (sync_err != cudaSuccess) {
         LOG(ERROR) << "IntraNodeNvlinkTransport: cudaEventSynchronize failed: "
                    << cudaGetErrorString(sync_err);
+        fail_all_tasks();
         return Status::Context("cudaEventSynchronize failed: " +
                                std::string(cudaGetErrorString(sync_err)));
     }
@@ -596,7 +570,10 @@ Status IntraNodeNvlinkTransport::submitTransferTask(
         if (request.target_id != LOCAL_SEGMENT_ID) {
             int rc = relocateSharedMemoryAddress(dest_addr, request.length,
                                                  request.target_id);
-            if (rc) return Status::Memory("device memory not registered");
+            if (rc) {
+                fail_all_tasks();
+                return Status::Memory("device memory not registered");
+            }
         }
         task.total_bytes = request.length;
         Slice *slice = getSliceCache().allocate();
@@ -764,7 +741,12 @@ int IntraNodeNvlinkTransport::relocateSharedMemoryAddress(uint64_t &dest_addr,
                     if (err != cudaSuccess) {
                         LOG(ERROR) << "IntraNodeNvlinkTransport: "
                                       "cudaIpcOpenMemHandle failed: "
-                                   << cudaGetErrorString(err);
+                                   << cudaGetErrorString(err)
+                                   << ", target_id=" << target_id
+                                   << ", registered_base="
+                                   << (void *)entry.addr
+                                   << ", requested_range=" << (void *)dest_addr
+                                   << "-" << (void *)(dest_addr + length);
                         return -1;
                     }
                     OpenedShmEntry shm_entry;
