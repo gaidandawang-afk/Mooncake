@@ -407,10 +407,20 @@ int IntraNodeNvlinkTransport::install(
     metadata_ = metadata;
     local_server_name_ = local_server_name;
 
+    auto old_desc = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
     auto desc = std::make_shared<SegmentDesc>();
     if (!desc) return ERR_MEMORY;
+    if (old_desc) *desc = *old_desc;
     desc->name = local_server_name_;
+#ifdef ENABLE_MULTI_PROTOCOL
+    if (desc->protocol.empty()) {
+        desc->protocol = "nvlink_intra";
+    } else if (desc->protocol.find("nvlink_intra") == std::string::npos) {
+        desc->protocol += ",nvlink_intra";
+    }
+#else
     desc->protocol = "nvlink_intra";
+#endif
     metadata_->addLocalSegment(LOCAL_SEGMENT_ID, local_server_name_,
                                std::move(desc));
     return 0;
@@ -629,15 +639,20 @@ int IntraNodeNvlinkTransport::registerLocalMemory(void *addr, size_t length,
     }
     cudaPointerAttributes attr;
     cudaError_t err = cudaPointerGetAttributes(&attr, addr);
-    if (err != cudaSuccess) {
+    if (err != cudaSuccess || attr.type != cudaMemoryTypeDevice) {
+#ifdef ENABLE_MULTI_PROTOCOL
+        (void)cudaGetLastError();
+        if (globalConfig().trace) {
+            LOG(INFO) << "IntraNodeNvlinkTransport: skipping non-device "
+                         "memory "
+                      << addr << ", leaving it to other transports";
+        }
+        return 0;
+#else
         LOG(ERROR)
             << "IntraNodeNvlinkTransport: cudaPointerGetAttributes failed";
         return -1;
-    }
-
-    if (attr.type != cudaMemoryTypeDevice) {
-        LOG(ERROR) << "Unsupported memory type, " << addr << " " << attr.type;
-        return -1;
+#endif
     }
 
     // Resolve the true cudaMalloc base address. Framework caching allocators
@@ -672,6 +687,9 @@ int IntraNodeNvlinkTransport::registerLocalMemory(void *addr, size_t length,
     desc.length = alloc_size;
     desc.name = location;
     desc.shm_name = serializeBinaryData(&handle, sizeof(cudaIpcMemHandle_t));
+#ifdef ENABLE_MULTI_PROTOCOL
+    desc.protocol = "nvlink_intra";
+#endif
     int rc = metadata_->addLocalMemoryBuffer(desc, true);
     if (rc == 0) {
         registered_base_addrs_.insert((uint64_t)base_ptr);
@@ -681,6 +699,14 @@ int IntraNodeNvlinkTransport::registerLocalMemory(void *addr, size_t length,
 
 int IntraNodeNvlinkTransport::unregisterLocalMemory(void *addr,
                                                     bool update_metadata) {
+#ifdef ENABLE_MULTI_PROTOCOL
+    cudaPointerAttributes attr;
+    cudaError_t attr_err = cudaPointerGetAttributes(&attr, addr);
+    if (attr_err != cudaSuccess || attr.type != cudaMemoryTypeDevice) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+#endif
     CUdeviceptr base_ptr = 0;
     size_t alloc_size = 0;
     CUresult cu_err =
@@ -698,7 +724,11 @@ int IntraNodeNvlinkTransport::unregisterLocalMemory(void *addr,
 
     {
         std::lock_guard<std::mutex> lock(register_mutex_);
-        registered_base_addrs_.erase((uint64_t)key_ptr);
+        auto it = registered_base_addrs_.find((uint64_t)key_ptr);
+#ifdef ENABLE_MULTI_PROTOCOL
+        if (it == registered_base_addrs_.end()) return 0;
+#endif
+        registered_base_addrs_.erase(it);
     }
     return metadata_->removeLocalMemoryBuffer(key_ptr, update_metadata);
 }

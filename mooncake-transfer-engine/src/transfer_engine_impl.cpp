@@ -206,7 +206,11 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
     // transport installation logic and use TCP transport only. This allows
     // running metadata-only instances without requiring specialized hardware
     // (e.g., NPU for Ascend Direct, RDMA HCAs, etc.).
-    if (getenv("MC_FORCE_TCP")) {
+    bool compose_intra_nvlink = false;
+#if defined(ENABLE_MULTI_PROTOCOL) && defined(USE_INTRA_NVLINK)
+    compose_intra_nvlink = getenv("MC_INTRANODE_NVLINK") != nullptr;
+#endif
+    if (getenv("MC_FORCE_TCP") && !compose_intra_nvlink) {
 #ifdef USE_TCP
         Transport* tcp_transport =
             multi_transports_->installTransport("tcp", nullptr);
@@ -332,6 +336,34 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
         const char* intra_env = getenv("MC_INTRANODE_NVLINK");
         // Explicit env var overrides take priority over HCA auto-detection
         if (intra_env) {
+#ifdef ENABLE_MULTI_PROTOCOL
+            if ((local_topology_->getHcaList().size() > 0 &&
+                 !getenv("MC_FORCE_TCP")) ||
+                getenv("MC_FORCE_HCA")) {
+                Transport* host_transport = multi_transports_->installTransport(
+                    "rdma", local_topology_);
+                if (!host_transport) {
+                    LOG(ERROR) << "Failed to install RDMA host transport";
+                    return -1;
+                }
+                LOG(INFO) << "Using RDMA host transport with intra-node "
+                             "NVLink";
+            } else {
+#ifdef USE_TCP
+                Transport* host_transport =
+                    multi_transports_->installTransport("tcp", nullptr);
+                if (!host_transport) {
+                    LOG(ERROR) << "Failed to install TCP host transport";
+                    return -1;
+                }
+                LOG(INFO) << "Using TCP host transport with intra-node NVLink";
+#else
+                LOG(ERROR) << "MC_INTRANODE_NVLINK requires USE_TCP when no "
+                              "RDMA HCA is available";
+                return -1;
+#endif
+            }
+#endif
             Transport* t =
                 multi_transports_->installTransport("nvlink_intra", nullptr);
             if (!t) {

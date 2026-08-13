@@ -80,7 +80,12 @@ class EventOverlap:
 
 
 class Buffer:
-    def __init__(self, group: dist.ProcessGroup, num_ep_buffer_bytes: int = 0):
+    def __init__(
+        self,
+        group: dist.ProcessGroup,
+        num_ep_buffer_bytes: int = 0,
+        connect_on_init: bool = True,
+    ):
         from mooncake import ep
 
         # Initialize the CPP runtime
@@ -101,7 +106,8 @@ class Buffer:
         self._maca_phase_token: Optional[torch.Tensor] = None
         self._maca_phase_recv_tokens: Optional[List[torch.Tensor]] = None
         self._warned_active_ranks_without_mooncake_backend = False
-        self.connect()
+        if connect_on_init:
+            self.connect()
 
     def _maca_phase_fence(self, send_event: Optional[Any] = None) -> None:
         if not _USE_MACA:
@@ -170,7 +176,12 @@ class Buffer:
     def connect(self, is_update: bool = False):
         from mooncake import ep
 
-        if not self._use_fallback:
+        # Gate the RDMA metadata exchange on actual RDMA availability, not the
+        # fused _use_fallback flag. _use_fallback also becomes False after a
+        # successful P2P-only connect, so a rejoin rank whose flag was never
+        # refreshed (connect_on_init=False) would otherwise skip this block
+        # while surviving ranks execute it, desynchronizing the group collectives.
+        if not self.runtime.ibgda_disabled():
             (raddr, rkey) = self.runtime.get_mr_info()
 
             raddr = torch.tensor([raddr], dtype=torch.int64, device="cuda")

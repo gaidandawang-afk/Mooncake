@@ -65,16 +65,19 @@ inline bool hostEquals(const std::string& a, const std::string& b) {
     return true;
 }
 
-// The device KV pool is registered under both rdma and hip in a "rdma,hip"
-// multi-protocol segment. hip transport uses GPU IPC, which only works between
-// processes on the same physical host, so a hip buffer is a valid transport for
-// a target only when that target lives on the same host as the initiator.
-// A cross-host target must fall back to rdma. Two engines co-located on one
-// host share the host portion of their segment name (they differ only in port).
-inline bool isHipReachableTarget(const std::string& target_segment_name,
-                                 const std::string& local_server_name) {
+// Intra-node GPU IPC transports only work between processes on the same
+// physical host. Two engines co-located on one host share the host portion of
+// their segment name (they differ only in port); cross-host requests must fall
+// back to a host transport.
+inline bool isIntraNodeReachableTarget(const std::string& target_segment_name,
+                                       const std::string& local_server_name) {
     return hostEquals(segmentHost(target_segment_name),
                       segmentHost(local_server_name));
+}
+
+inline bool isHipReachableTarget(const std::string& target_segment_name,
+                                 const std::string& local_server_name) {
+    return isIntraNodeReachableTarget(target_segment_name, local_server_name);
 }
 
 }  // namespace mooncake

@@ -34,6 +34,13 @@ TEST(MultiTransportLocalityTest, HipReachableForSameHostDifferentPort) {
     EXPECT_TRUE(isHipReachableTarget("node-a:8000", "node-a:9000"));
 }
 
+TEST(MultiTransportLocalityTest, IntraNodeTransportReachability) {
+    EXPECT_TRUE(
+        isIntraNodeReachableTarget("node-a:8000", "node-a:9000"));
+    EXPECT_FALSE(
+        isIntraNodeReachableTarget("node-b:8000", "node-a:9000"));
+}
+
 TEST(MultiTransportLocalityTest, HipReachableForIdenticalName) {
     EXPECT_TRUE(isHipReachableTarget("node-a:8000", "node-a:8000"));
 }
