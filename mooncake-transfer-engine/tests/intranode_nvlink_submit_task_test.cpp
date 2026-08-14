@@ -38,16 +38,22 @@ class TestableIntraNodeNvlinkTransport : public IntraNodeNvlinkTransport {
     }
 };
 
-TEST(IntraNodeNvlinkSubmitTaskTest, SetupFailureFailsWholeBatch) {
+TEST(IntraNodeNvlinkSubmitTaskTest, PeerSetupFailureOnlyFailsMatchingTask) {
     int device_count = 0;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
         GTEST_SKIP() << "CUDA device required";
     }
 
     constexpr Transport::SegmentID kRemoteSegment = 1;
-    constexpr uint64_t kLocalAddress = 0x10000;
     constexpr uint64_t kRemoteAddress = 0x20000;
     constexpr size_t kLength = 16;
+
+    void *source = nullptr;
+    void *local_target_0 = nullptr;
+    void *local_target_2 = nullptr;
+    ASSERT_EQ(cudaMalloc(&source, kLength), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&local_target_0, kLength), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&local_target_2, kLength), cudaSuccess);
 
     auto metadata = std::make_shared<TransferMetadata>(P2PHANDSHAKE);
     TestableIntraNodeNvlinkTransport transport;
@@ -72,26 +78,38 @@ TEST(IntraNodeNvlinkSubmitTaskTest, SetupFailureFailsWholeBatch) {
     std::vector<Transport::TransferRequest> requests(3);
     for (auto &request : requests) {
         request.opcode = Transport::TransferRequest::WRITE;
-        request.source = reinterpret_cast<void *>(kLocalAddress);
+        request.source = source;
         request.length = kLength;
         request.target_id = LOCAL_SEGMENT_ID;
-        request.target_offset = kLocalAddress;
     }
+    requests[0].target_offset =
+        reinterpret_cast<uint64_t>(local_target_0);
     requests[1].target_id = kRemoteSegment;
     requests[1].target_offset = kRemoteAddress;
+    requests[2].target_offset =
+        reinterpret_cast<uint64_t>(local_target_2);
 
     auto batch_id = transport.allocateBatchID(requests.size());
     auto submit_status = transport.submitTransfer(batch_id, requests);
     ASSERT_FALSE(submit_status.ok());
     ASSERT_TRUE(submit_status.IsMemory());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
+    const std::vector<Transport::TransferStatusEnum> expected_statuses = {
+        Transport::TransferStatusEnum::COMPLETED,
+        Transport::TransferStatusEnum::FAILED,
+        Transport::TransferStatusEnum::COMPLETED,
+    };
     for (size_t task_id = 0; task_id < requests.size(); ++task_id) {
         Transport::TransferStatus status;
         ASSERT_EQ(transport.getTransferStatus(batch_id, task_id, status),
                   Status::OK());
-        EXPECT_EQ(status.s, Transport::TransferStatusEnum::FAILED);
+        EXPECT_EQ(status.s, expected_statuses[task_id]);
     }
     EXPECT_EQ(transport.freeBatchID(batch_id), Status::OK());
+    EXPECT_EQ(cudaFree(local_target_2), cudaSuccess);
+    EXPECT_EQ(cudaFree(local_target_0), cudaSuccess);
+    EXPECT_EQ(cudaFree(source), cudaSuccess);
 }
 
 }  // namespace

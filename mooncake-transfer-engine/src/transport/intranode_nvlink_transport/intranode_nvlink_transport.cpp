@@ -503,30 +503,24 @@ Status IntraNodeNvlinkTransport::getTransferStatus(BatchID batch_id,
 
 Status IntraNodeNvlinkTransport::submitTransferTask(
     const std::vector<TransferTask *> &task_list) {
-    // A synchronous setup error still has to leave every task in a terminal
-    // state. Callers poll getTransferStatus() after submission, and a task with
-    // no slices would otherwise satisfy 0 == 0 and be reported COMPLETED.
-    // This mirrors RdmaTransport's failure semantics.
+    // A synchronous setup error still has to leave the affected task in a
+    // terminal state. A task with no slices would otherwise satisfy 0 == 0
+    // and be reported COMPLETED by getTransferStatus().
+    auto fail_task = [&](TransferTask &task) {
+        Slice *slice = getSliceCache().allocate();
+        assert(slice);
+        slice->source_addr = nullptr;
+        slice->length = 0;
+        slice->task = &task;
+        slice->status = Slice::PENDING;
+        task.slice_list.push_back(slice);
+        __sync_fetch_and_add(&task.slice_count, 1);
+        slice->markFailed();
+    };
     auto fail_all_tasks = [&]() {
         for (auto *task : task_list) {
             assert(task);
-            bool has_slice = false;
-            for (auto *slice : task->slice_list) {
-                if (!slice) continue;
-                has_slice = true;
-                if (slice->status == Slice::PENDING) slice->markFailed();
-            }
-            if (has_slice) continue;
-
-            Slice *slice = getSliceCache().allocate();
-            assert(slice);
-            slice->source_addr = nullptr;
-            slice->length = 0;
-            slice->task = task;
-            slice->status = Slice::PENDING;
-            task->slice_list.push_back(slice);
-            __sync_fetch_and_add(&task->slice_count, 1);
-            slice->markFailed();
+            fail_task(*task);
         }
     };
 
@@ -560,6 +554,7 @@ Status IntraNodeNvlinkTransport::submitTransferTask(
     std::vector<void *> dsts, srcs;
     std::vector<size_t> sizes;
     std::vector<Slice *> slices;
+    Status submit_status = Status::OK();
 
     for (size_t index = 0; index < task_list.size(); ++index) {
         assert(task_list[index]);
@@ -571,8 +566,10 @@ Status IntraNodeNvlinkTransport::submitTransferTask(
             int rc = relocateSharedMemoryAddress(dest_addr, request.length,
                                                  request.target_id);
             if (rc) {
-                fail_all_tasks();
-                return Status::Memory("device memory not registered");
+                fail_task(task);
+                submit_status =
+                    Status::Memory("device memory not registered");
+                continue;
             }
         }
         task.total_bytes = request.length;
@@ -603,7 +600,7 @@ Status IntraNodeNvlinkTransport::submitTransferTask(
     // Phase 2: Submit all memcpy operations
     submitBatchMemcpy(slices, srcs, dsts, sizes, stream);
 
-    return Status::OK();
+    return submit_status;
 }
 
 int IntraNodeNvlinkTransport::registerLocalMemory(void *addr, size_t length,
