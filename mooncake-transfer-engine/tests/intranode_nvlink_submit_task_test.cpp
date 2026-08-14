@@ -85,11 +85,10 @@ TEST(IntraNodeNvlinkSubmitTaskTest, SetupFailureFailsWholeBatch) {
     ASSERT_FALSE(submit_status.ok());
     ASSERT_TRUE(submit_status.IsMemory());
 
-    std::vector<Transport::TransferStatus> transfer_status;
-    ASSERT_EQ(transport.getTransferStatus(batch_id, transfer_status),
-              Status::OK());
-    ASSERT_EQ(transfer_status.size(), requests.size());
-    for (const auto &status : transfer_status) {
+    for (size_t task_id = 0; task_id < requests.size(); ++task_id) {
+        Transport::TransferStatus status;
+        ASSERT_EQ(transport.getTransferStatus(batch_id, task_id, status),
+                  Status::OK());
         EXPECT_EQ(status.s, Transport::TransferStatusEnum::FAILED);
     }
     EXPECT_EQ(transport.freeBatchID(batch_id), Status::OK());
