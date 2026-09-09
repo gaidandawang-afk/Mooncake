@@ -270,7 +270,8 @@ dispatch(void* packed_recv_x, float* packed_recv_x_scales,
             mc_bar_sync(1, num_threads);
 
             // Issue sends
-            if (dst_expert_idx >= 0) {
+            if (dst_expert_idx >= 0 &&
+                active_ranks[dst_expert_idx / num_local_experts]) {
                 int slot_idx = lane_id == 0 ? atomicAdd(atomic_counter_per_expert + dst_expert_idx, 1) : 0;
                 slot_idx = __shfl_sync(0xffffffff, slot_idx, 0);
                 const auto dst_rank = dst_expert_idx / num_local_experts;
@@ -339,7 +340,8 @@ dispatch(void* packed_recv_x, float* packed_recv_x_scales,
         #pragma unroll 8
         for (int i = lane_id; i < num_tokens * num_topk; i += 32) {
             auto idx = static_cast<int>(__ldg(topk_idx + i));
-            if (idx >= expert_begin_idx and idx < expert_end_idx)
+            if (idx >= expert_begin_idx and idx < expert_end_idx and
+                active_ranks[idx / num_local_experts])
                 expert_count[idx - expert_begin_idx] ++;
         }
 
@@ -363,15 +365,17 @@ dispatch(void* packed_recv_x, float* packed_recv_x_scales,
 
         // Wait local sends issued and send expert counts
         while (mc_ld_acquire(atomic_finish_counter_per_expert + responsible_expert_idx) != FINISHED_SUM_TAG * 2);
-        if (dst_rank != rank) {
-            int* signal_ptr = rdma_recv_signal_buffer + dst_expert_local_idx * num_ranks + rank;
-            mc_red_add(comm_ctx, dst_rank,
-                       ep_qp_channel(dst_expert_local_idx, num_qp_per_rank,
-                                     active_qps_per_rank),
-                       num_qp_per_rank, signal_ptr,
-                       static_cast<int32_t>(-num_tokens_sent - 1));
-        } else {
-            mc_st_release(rdma_recv_signal_buffer + dst_expert_local_idx * num_ranks + rank, -num_tokens_sent - 1);
+        if (active_ranks[dst_rank]) {
+            if (dst_rank != rank) {
+                int* signal_ptr = rdma_recv_signal_buffer + dst_expert_local_idx * num_ranks + rank;
+                mc_red_add(comm_ctx, dst_rank,
+                           ep_qp_channel(dst_expert_local_idx, num_qp_per_rank,
+                                         active_qps_per_rank),
+                           num_qp_per_rank, signal_ptr,
+                           static_cast<int32_t>(-num_tokens_sent - 1));
+            } else {
+                mc_st_release(rdma_recv_signal_buffer + dst_expert_local_idx * num_ranks + rank, -num_tokens_sent - 1);
+            }
         }
 
         // Clean workspace for next use
@@ -604,7 +608,9 @@ combine(void* combined_x, int32_t* active_ranks,
         unpack2(layout, num_tokens_to_send, offset);
 
         // Issue IBGDA send
-        for (int token_idx = offset + sub_warp_id; token_idx < offset + num_tokens_to_send; token_idx += kNumWarpsPerGroup) {
+        for (int token_idx = offset + sub_warp_id;
+             active_ranks[dst_rank] && token_idx < offset + num_tokens_to_send;
+             token_idx += kNumWarpsPerGroup) {
             const auto x_int4 = local_x + token_idx * hidden_bf16_int4;
             const auto rdma_send_type_row = reinterpret_cast<int*>(rdma_send_x_vec + token_idx * num_bytes_per_slot);
             const auto rdma_send_x_vec_row = reinterpret_cast<uint8_t*>(rdma_send_type_row);
@@ -640,14 +646,16 @@ combine(void* combined_x, int32_t* active_ranks,
         mc_bar_sync(warp_group_id + 1, kNumWarpsPerGroup * 32);
         if (sub_warp_id == 1 and lane_id == 0) {
             while (mc_ld_acquire(atomic_clean_flag) == 0);
-            if (dst_rank != rank) {
-                int* signal_ptr = rdma_recv_signal_buffer + global_expert_idx;
-                mc_signal(comm_ctx, dst_rank,
-                          ep_qp_channel(local_expert_idx, num_qp_per_rank,
-                                        active_qps_per_rank),
-                          num_qp_per_rank, signal_ptr, 1);
-            } else {
-                mc_st_release(rdma_recv_signal_buffer + global_expert_idx, 1);
+            if (active_ranks[dst_rank]) {
+                if (dst_rank != rank) {
+                    int* signal_ptr = rdma_recv_signal_buffer + global_expert_idx;
+                    mc_signal(comm_ctx, dst_rank,
+                              ep_qp_channel(local_expert_idx, num_qp_per_rank,
+                                            active_qps_per_rank),
+                              num_qp_per_rank, signal_ptr, 1);
+                } else {
+                    mc_st_release(rdma_recv_signal_buffer + global_expert_idx, 1);
+                }
             }
             mc_atomic_add_release(atomic_clean_flag, -1);
         }

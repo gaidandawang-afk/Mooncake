@@ -184,6 +184,65 @@ TEST_F(TransferMetadataTest, NcclMetadataAndHandshakePayloadRoundTrip) {
     EXPECT_EQ(response.payload, "reply:bootstrap");
 }
 
+#ifdef ENABLE_MULTI_PROTOCOL
+TEST_F(TransferMetadataTest, TcpIntraNvlinkMetadataRoundTrip) {
+    TransferMetadata server(P2PHANDSHAKE);
+    int sockfd = -1;
+    const uint16_t port = findAvailableTcpPort(sockfd);
+    ASSERT_NE(port, 0);
+    const std::string host = globalConfig().use_ipv6 ? "::1" : "127.0.0.1";
+    const std::string server_name =
+        maybeWrapIpV6(host) + ":" + std::to_string(port);
+
+    auto server_segment = std::make_shared<TransferMetadata::SegmentDesc>();
+    server_segment->name = server_name;
+    server_segment->protocol = "tcp,nvlink_intra";
+    server_segment->tcp_data_port = 12345;
+    server_segment->tcp_proto_version = 2;
+
+    TransferMetadata::BufferDesc host_buffer;
+    host_buffer.name = "host";
+    host_buffer.addr = 0x10000;
+    host_buffer.length = 64;
+    host_buffer.protocol = "tcp";
+    server_segment->buffers.push_back(host_buffer);
+
+    TransferMetadata::BufferDesc device_buffer;
+    device_buffer.name = "cuda:0";
+    device_buffer.addr = 0x20000;
+    device_buffer.length = 128;
+    device_buffer.protocol = "nvlink_intra";
+    device_buffer.shm_name = "serialized-cuda-ipc-handle";
+    server_segment->buffers.push_back(device_buffer);
+
+    ASSERT_EQ(server.addLocalSegment(LOCAL_SEGMENT_ID, server_name,
+                                     std::move(server_segment)),
+              0);
+
+    TransferMetadata::RpcMetaDesc rpc{};
+    rpc.ip_or_host_name = host;
+    rpc.rpc_port = port;
+    rpc.sockfd = sockfd;
+    ASSERT_EQ(server.addRpcMetaEntry("tcp-nvlink-metadata-test", rpc), 0);
+    ASSERT_EQ(server.startHandshakeDaemon(nullptr, port, sockfd), 0);
+
+    TransferMetadata client(P2PHANDSHAKE);
+    auto peer_segment = client.getSegmentDesc(server_name);
+    ASSERT_NE(peer_segment, nullptr);
+    EXPECT_EQ(peer_segment->protocol, "tcp,nvlink_intra");
+    EXPECT_EQ(peer_segment->tcp_data_port, 12345);
+    EXPECT_EQ(peer_segment->tcp_proto_version, 2);
+    ASSERT_EQ(peer_segment->buffers.size(), 2U);
+    EXPECT_EQ(peer_segment->buffers[0].protocol, "tcp");
+    EXPECT_EQ(peer_segment->buffers[0].addr, 0x10000U);
+    EXPECT_EQ(peer_segment->buffers[1].protocol, "nvlink_intra");
+    EXPECT_EQ(peer_segment->buffers[1].addr, 0x20000U);
+    EXPECT_EQ(peer_segment->buffers[1].name, "cuda:0");
+    EXPECT_EQ(peer_segment->buffers[1].shm_name,
+              "serialized-cuda-ipc-handle");
+}
+#endif
+
 // add, get and remove RPCMetaEntryMeta
 TEST_F(TransferMetadataTest, RpcMetaEntryTest) {
     auto hostname_port = parseHostNameWithPort(local_server_name);

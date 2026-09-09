@@ -510,41 +510,61 @@ Status MultiTransport::selectTransport(const TransferRequest& entry,
     // priority instead of relying on buffer registration order.
     if (proto.find(',') != std::string::npos) {
         auto protocol_priority = [](const std::string& p) {
-            // hip is intra-node GPU-IPC only. On a cross-node request a
-            // hip+rdma segment must fall through to rdma; allow deployments
-            // that know they need the cross-node path to de-prioritize hip.
+            // GPU-IPC transports are intra-node only. On a cross-node request
+            // the segment must fall through to a host transport.
             if (p == "hip") return std::getenv("MC_DISABLE_HIP") ? 0 : 4;
             if (p == "maca") return std::getenv("MC_DISABLE_MACA") ? 0 : 4;
+            if (p == "nvlink_intra") return 4;
             if (p == "cxl") return 3;
             if (p == "rdma") return 2;
             if (p == "tcp") return 1;
             return 0;
         };
-        // hip transport uses GPU IPC, which cannot reach a GPU on another host.
-        // The device KV pool is registered under both rdma and hip, so a
-        // cross-host target must skip its hip buffers and fall back to rdma.
-        // This makes the intra-node fast path (hip) and the cross-node path
-        // (rdma) work automatically from a single multi-protocol segment,
-        // without requiring the operator to set MC_DISABLE_HIP.
-        const bool hip_reachable =
-            isHipReachableTarget(target_segment_desc->name, local_server_name_);
-        std::string chosen;
-        int chosen_priority = -1;
-        for (const auto& buffer : target_segment_desc->buffers) {
-            // CXL buffers locate via offset + cxl_base_addr; all other
-            // protocols use the absolute virtual address in buffer.addr.
-            uint64_t start =
-                (buffer.protocol == "cxl")
-                    ? buffer.offset + target_segment_desc->cxl_base_addr
-                    : buffer.addr;
-            if (entry.target_offset >= start &&
-                entry.target_offset < start + buffer.length) {
-                if (buffer.protocol == "hip" && !hip_reachable) continue;
-                int priority = protocol_priority(buffer.protocol);
-                if (priority > chosen_priority) {
-                    chosen = buffer.protocol;
-                    chosen_priority = priority;
+        auto select_buffer_protocol = [&](const auto& segment_desc) {
+            // Intra-node GPU IPC cannot reach a GPU on another host. When a
+            // device buffer is registered under both GPU IPC and a host
+            // transport, skip the GPU-IPC registration for cross-host targets
+            // and use the host fallback automatically.
+            const bool intra_node_reachable = isIntraNodeReachableTarget(
+                segment_desc->name, local_server_name_);
+            std::string selected;
+            int selected_priority = -1;
+            for (const auto& buffer : segment_desc->buffers) {
+                // CXL buffers locate via offset + cxl_base_addr; all other
+                // protocols use the absolute virtual address in buffer.addr.
+                uint64_t start =
+                    (buffer.protocol == "cxl")
+                        ? buffer.offset + segment_desc->cxl_base_addr
+                        : buffer.addr;
+                if (entry.target_offset >= start &&
+                    entry.target_offset < start + buffer.length) {
+                    if ((buffer.protocol == "hip" ||
+                         buffer.protocol == "nvlink_intra") &&
+                        !intra_node_reachable)
+                        continue;
+                    int priority = protocol_priority(buffer.protocol);
+                    if (priority > selected_priority) {
+                        selected = buffer.protocol;
+                        selected_priority = priority;
+                    }
                 }
+            }
+            return selected;
+        };
+
+        std::string chosen = select_buffer_protocol(target_segment_desc);
+        if (chosen.empty()) {
+            LOG(WARNING)
+                << "MultiTransport::selectTransport refreshing segment after "
+                   "buffer miss: target_id="
+                << entry.target_id << " target_offset=" << entry.target_offset
+                << " cached_buffers=" << target_segment_desc->buffers.size();
+            auto refreshed_segment_desc =
+                metadata_->getSegmentDescByID(entry.target_id, true);
+            if (refreshed_segment_desc) {
+                target_segment_desc = std::move(refreshed_segment_desc);
+                proto = target_segment_desc->protocol;
+                chosen = select_buffer_protocol(target_segment_desc);
             }
         }
         if (chosen.empty()) {
@@ -553,6 +573,8 @@ Status MultiTransport::selectTransport(const TransferRequest& entry,
                 "segment " +
                 std::to_string(entry.target_id));
         }
+        const bool intra_node_reachable = isIntraNodeReachableTarget(
+            target_segment_desc->name, local_server_name_);
         if (!transport_map_.count(chosen)) {
             return Status::NotSupportedTransport("Transport " + chosen +
                                                  " not installed");
@@ -560,7 +582,7 @@ Status MultiTransport::selectTransport(const TransferRequest& entry,
         if (globalConfig().trace) {
             LOG(INFO) << "MultiTransport::selectTransport route: target_id="
                       << entry.target_id << " segment_protocol=\"" << proto
-                      << "\" hip_reachable=" << hip_reachable
+                      << "\" intra_node_reachable=" << intra_node_reachable
                       << " chosen=" << chosen;
         }
         transport = transport_map_[chosen].get();

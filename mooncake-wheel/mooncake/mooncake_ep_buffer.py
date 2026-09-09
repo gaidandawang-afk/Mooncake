@@ -1,7 +1,11 @@
+import logging
 import os
 import torch
 import torch.distributed as dist
 from typing import Any, Callable, List, Tuple, Optional, Union
+
+
+logger = logging.getLogger(__name__)
 
 
 def _env_enabled(name: str, default: bool = False) -> bool:
@@ -80,7 +84,12 @@ class EventOverlap:
 
 
 class Buffer:
-    def __init__(self, group: dist.ProcessGroup, num_ep_buffer_bytes: int = 0):
+    def __init__(
+        self,
+        group: dist.ProcessGroup,
+        num_ep_buffer_bytes: int = 0,
+        connect_on_init: bool = True,
+    ):
         from mooncake import ep
 
         # Initialize the CPP runtime
@@ -101,7 +110,32 @@ class Buffer:
         self._maca_phase_token: Optional[torch.Tensor] = None
         self._maca_phase_recv_tokens: Optional[List[torch.Tensor]] = None
         self._warned_active_ranks_without_mooncake_backend = False
-        self.connect()
+        if connect_on_init:
+            self.connect()
+        else:
+            self._prepare_deferred_fast_path()
+
+    def _prepare_deferred_fast_path(self) -> None:
+        """Install the local P2P entry before recovery-rank graph capture."""
+        try:
+            local_handle = self.runtime.get_ipc_handle()
+            handles = [[] for _ in range(self.group_size)]
+            handles[self.rank] = local_handle
+            active_ranks_mask = [0] * self.group_size
+            active_ranks_mask[self.rank] = 1
+            self.runtime.sync_nvlink_ipc_handles(handles, active_ranks_mask)
+            self._use_fallback = not bool(self.runtime.use_fast_path())
+            logger.info(
+                "[Rank %d] Prepared deferred local EP fast path: fallback=%s",
+                self.rank,
+                self._use_fallback,
+            )
+        except Exception as e:
+            logger.warning(
+                "[Rank %d] Failed to prepare deferred local EP fast path: %s",
+                self.rank,
+                e,
+            )
 
     def _maca_phase_fence(self, send_event: Optional[Any] = None) -> None:
         if not _USE_MACA:
@@ -170,7 +204,12 @@ class Buffer:
     def connect(self, is_update: bool = False):
         from mooncake import ep
 
-        if not self._use_fallback:
+        # Gate the RDMA metadata exchange on actual RDMA availability, not the
+        # fused _use_fallback flag. _use_fallback also becomes False after a
+        # successful P2P-only connect, so a rejoin rank whose flag was never
+        # refreshed (connect_on_init=False) would otherwise skip this block
+        # while surviving ranks execute it, desynchronizing the group collectives.
+        if not self.runtime.ibgda_disabled():
             (raddr, rkey) = self.runtime.get_mr_info()
 
             raddr = torch.tensor([raddr], dtype=torch.int64, device="cuda")
